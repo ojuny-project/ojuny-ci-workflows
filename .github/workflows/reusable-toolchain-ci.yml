@@ -1,0 +1,194 @@
+name: reusable-toolchain-ci
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name used in the artifact and result"
+        required: true
+        type: string
+      toolchain:
+        description: "Toolchain to run: go or rust"
+        required: true
+        type: string
+      workdir:
+        description: "Directory that holds the toolchain project"
+        required: false
+        type: string
+        default: "."
+      command:
+        description: "Command to run; empty selects the toolchain default"
+        required: false
+        type: string
+        default: ""
+      cache_key_file:
+        description: "Lock file used in the cache key; empty selects the toolchain default"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve the command and cache key
+        id: resolve
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+          COMMAND: ${{ inputs.command }}
+          CACHE_KEY_FILE: ${{ inputs.cache_key_file }}
+        run: |
+          case "$TOOLCHAIN" in
+            go)
+              default_command="go vet ./..."
+              default_key="go.sum"
+              ;;
+            rust)
+              default_command="cargo test --locked"
+              default_key="Cargo.lock"
+              ;;
+            *)
+              echo "unsupported toolchain: $TOOLCHAIN" >&2
+              exit 2
+              ;;
+          esac
+          if [ -z "$COMMAND" ]; then
+            COMMAND="$default_command"
+          fi
+          if [ -z "$CACHE_KEY_FILE" ]; then
+            CACHE_KEY_FILE="$default_key"
+          fi
+          echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
+          echo "cache_key_file=$CACHE_KEY_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        if: inputs.toolchain == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Record the Go version
+        if: inputs.toolchain == 'go'
+        id: go-version
+        run: echo "version=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Go module and build cache
+        if: inputs.toolchain == 'go'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles(format('{0}/{1}', inputs.workdir, steps.resolve.outputs.cache_key_file)) }}-${{ steps.go-version.outputs.version }}
+          restore-keys: |
+            go-${{ runner.os }}-
+
+      - name: Set up Rust
+        if: inputs.toolchain == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Record the Rust channel
+        if: inputs.toolchain == 'rust'
+        id: rust-version
+        run: echo "channel=stable-$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Rust registry and target cache
+        if: inputs.toolchain == 'rust'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ inputs.workdir }}/target
+          key: rust-${{ runner.os }}-${{ hashFiles(format('{0}/{1}', inputs.workdir, steps.resolve.outputs.cache_key_file)) }}-${{ steps.rust-version.outputs.channel }}
+          restore-keys: |
+            rust-${{ runner.os }}-
+
+      - name: Run the toolchain check
+        id: run
+        working-directory: ${{ inputs.workdir }}
+        env:
+          COMMAND: ${{ steps.resolve.outputs.command }}
+          REPO: ${{ inputs.repo }}
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          set +e
+          started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          start_seconds=$(date +%s)
+          bash -o pipefail -c "$COMMAND" 2>&1 | tee "$GITHUB_WORKSPACE/toolchain.log"
+          status=${PIPESTATUS[0]}
+          end_seconds=$(date +%s)
+          finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          duration=$((end_seconds - start_seconds))
+          STATUS="$status" STARTED="$started" FINISHED="$finished" DURATION="$duration" \
+            REPO="$REPO" TOOLCHAIN="$TOOLCHAIN" \
+            python3 - <<'PY'
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          status_code = int(os.environ["STATUS"])
+          status = "pass" if status_code == 0 else "fail"
+          log_path = root / "toolchain.log"
+          log = log_path.read_text(errors="replace") if log_path.exists() else ""
+          message = "" if status == "pass" else f"command exited {status_code}"
+          duration = float(os.environ["DURATION"])
+          payload = {
+              "runner_version": "toolchain-ci",
+              "started_at": os.environ["STARTED"],
+              "finished_at": os.environ["FINISHED"],
+              "results": [
+                  {
+                      "repo": os.environ["REPO"],
+                      "check": os.environ["TOOLCHAIN"],
+                      "tier": "nix",
+                      "status": status,
+                      "duration_seconds": duration,
+                      "log": log if status == "fail" else None,
+                      "message": message,
+                  }
+              ],
+          }
+          (root / "result.json").write_text(json.dumps(payload, indent=2) + "\n")
+          suite = ET.Element(
+              "testsuite",
+              name="ojuny-ci",
+              tests="1",
+              failures=str(1 if status == "fail" else 0),
+              errors="0",
+              skipped="0",
+          )
+          case = ET.SubElement(
+              suite,
+              "testcase",
+              classname=f"{os.environ['REPO']}.nix",
+              name=os.environ["TOOLCHAIN"],
+              time=f"{duration:.3f}",
+          )
+          if status == "fail":
+              failure = ET.SubElement(case, "failure", message=message)
+              failure.text = log
+          ET.ElementTree(suite).write(
+              root / "junit.xml", encoding="utf-8", xml_declaration=True
+          )
+          PY
+          exit "$status"
+
+      - name: Upload the toolchain results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ojuny-toolchain-${{ inputs.repo }}
+          path: |
+            result.json
+            junit.xml
+          if-no-files-found: ignore

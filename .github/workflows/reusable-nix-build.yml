@@ -1,0 +1,157 @@
+name: reusable-nix-build
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name used in the artifact"
+        required: true
+        type: string
+      attrs:
+        description: "Newline-separated flake attribute list"
+        required: true
+        type: string
+      systems:
+        description: "Space or comma separated systems"
+        required: false
+        type: string
+        default: "x86_64-linux"
+      eval_only:
+        description: "Evaluate the attributes without building"
+        required: false
+        type: boolean
+        default: false
+      max_jobs:
+        description: "Maximum parallel nix build jobs"
+        required: false
+        type: number
+        default: 4
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 120
+    secrets:
+      cache_token:
+        description: "Optional caller-owned binary cache token"
+        required: false
+    outputs:
+      report:
+        description: "Path to the JSON report"
+        value: ${{ jobs.nix_build.outputs.report }}
+      failed_attrs:
+        description: "Comma separated failed attributes"
+        value: ${{ jobs.nix_build.outputs.failed_attrs }}
+
+permissions:
+  contents: read
+
+jobs:
+  nix_build:
+    runs-on: ${{ fromJSON(inputs.eval_only && '["ubuntu-24.04"]' || '["self-hosted", "ojuny-ci-server"]') }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    outputs:
+      report: ${{ steps.build.outputs.report }}
+      failed_attrs: ${{ steps.build.outputs.failed_attrs }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Hash the attribute list
+        id: attrs
+        env:
+          ATTRS: ${{ inputs.attrs }}
+        run: echo "hash=$(printf '%s' "$ATTRS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the nix cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nix
+          key: nix-build-${{ runner.os }}-${{ hashFiles('**/flake.lock') }}-${{ steps.attrs.outputs.hash }}
+          restore-keys: |
+            nix-build-${{ runner.os }}-${{ hashFiles('**/flake.lock') }}-
+
+      - name: Evaluate and build the attributes
+        id: build
+        env:
+          REPO: ${{ inputs.repo }}
+          ATTRS: ${{ inputs.attrs }}
+          SYSTEMS: ${{ inputs.systems }}
+          EVAL_ONLY: ${{ inputs.eval_only }}
+          MAX_JOBS: ${{ inputs.max_jobs }}
+          CACHE_TOKEN: ${{ secrets.cache_token }}
+        run: |
+          set -uo pipefail
+          mkdir -p logs
+          : > results.jsonl
+          failed_attrs=()
+
+          systems="${SYSTEMS//,/ }"
+          if [ -z "$systems" ]; then
+            systems="x86_64-linux"
+          fi
+
+          while IFS= read -r attr; do
+            if [ -z "$attr" ]; then
+              continue
+            fi
+            for system in $systems; do
+              safe="$(printf '%s-%s' "$attr" "$system" | tr '/: ' '---' | tr -cd 'A-Za-z0-9._-')"
+              log="logs/${safe}.log"
+              : > "$log"
+              started="$(date +%s)"
+              status="pass"
+              output=""
+              if [ "$EVAL_ONLY" = "true" ]; then
+                if ! nix eval ".#${attr}" --system "$system" >> "$log" 2>&1; then
+                  status="fail"
+                fi
+              else
+                if ! output="$(nix build ".#${attr}" --system "$system" --max-jobs "$MAX_JOBS" --no-link --print-out-paths 2>> "$log")"; then
+                  status="fail"
+                fi
+              fi
+              duration=$(( $(date +%s) - started ))
+              jq -n \
+                --arg attr "$attr" \
+                --arg system "$system" \
+                --arg status "$status" \
+                --arg log "$log" \
+                --arg output "$output" \
+                --argjson duration "$duration" \
+                '{attr:$attr, system:$system, status:$status, duration_seconds:$duration, log:$log, output:$output}' >> results.jsonl
+              if [ "$status" = "fail" ]; then
+                failed_attrs+=("$attr")
+              fi
+            done
+          done <<< "$ATTRS"
+
+          failed="$(printf '%s\n' "${failed_attrs[@]}" | sort -u | paste -sd, -)"
+
+          jq -n \
+            --arg repo "$REPO" \
+            --arg systems "$systems" \
+            --arg failed_attrs "$failed" \
+            --argjson eval_only "$EVAL_ONLY" \
+            --slurpfile results results.jsonl \
+            '{repo:$repo, eval_only:$eval_only, systems:($systems | split(" ") | map(select(length > 0))), failed_attrs:($failed_attrs | split(",") | map(select(length > 0))), results:$results}' > nix-build-report.json
+
+          echo "report=nix-build-report.json" >> "$GITHUB_OUTPUT"
+          echo "failed_attrs=$failed" >> "$GITHUB_OUTPUT"
+          if [ "${#failed_attrs[@]}" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload the nix build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nix-build-${{ inputs.repo }}
+          path: |
+            nix-build-report.json
+            logs/
+          if-no-files-found: ignore

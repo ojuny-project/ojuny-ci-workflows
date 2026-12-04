@@ -1,0 +1,206 @@
+name: reusable-publish
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "One of pages, release or record"
+        required: true
+        type: string
+      publish_dir:
+        description: "Built directory to publish"
+        required: false
+        type: string
+        default: "dist"
+      record_path:
+        description: "Record file to commit"
+        required: false
+        type: string
+        default: ""
+      branch:
+        description: "Branch used for the record commit or release tag"
+        required: false
+        type: string
+        default: "main"
+      repository:
+        description: "Caller fork as owner/name; empty uses the caller repository"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      token:
+        description: "Caller token with pages write and contents write on the caller fork"
+        required: true
+    outputs:
+      page_url:
+        description: "Deployment URL"
+        value: ${{ jobs.publish.outputs.page_url }}
+      commit:
+        description: "Record commit"
+        value: ${{ jobs.publish.outputs.commit }}
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      page_url: ${{ steps.receipt.outputs.page_url }}
+      commit: ${{ steps.receipt.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.repository != '' && inputs.repository || github.repository }}
+          token: ${{ secrets.token }}
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: Restore the npm cache
+        if: ${{ hashFiles('**/package-lock.json') != '' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-publish-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            npm-publish-${{ runner.os }}-
+
+      - name: Validate the target
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          case "$TARGET" in
+            pages|release|record) ;;
+            *)
+              echo "target must be pages, release or record" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check the caller fork
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          REPOSITORY: ${{ inputs.repository != '' && inputs.repository || github.repository }}
+        run: |
+          permission="$(gh repo view "$REPOSITORY" --json viewerPermission --jq .viewerPermission)"
+          case "$permission" in
+            ADMIN|MAINTAIN|WRITE) ;;
+            *)
+              echo "token has no write access to $REPOSITORY" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Upload the Pages artifact
+        if: ${{ inputs.target == 'pages' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ inputs.publish_dir }}
+
+      - name: Deploy to Pages
+        if: ${{ inputs.target == 'pages' }}
+        id: pages
+        uses: actions/deploy-pages@v4
+        with:
+          token: ${{ secrets.token }}
+
+      - name: Publish the release
+        if: ${{ inputs.target == 'release' }}
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          REPOSITORY: ${{ inputs.repository != '' && inputs.repository || github.repository }}
+          TAG: ${{ inputs.branch }}
+          PUBLISH_DIR: ${{ inputs.publish_dir }}
+        run: |
+          mkdir -p publish-receipt
+          archive="publish-receipt/${TAG}.tar.gz"
+          tar -czf "$archive" -C "$PUBLISH_DIR" .
+          if gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$archive" --repo "$REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$archive" --repo "$REPOSITORY" --title "$TAG" --notes "Published from $GITHUB_SHA"
+          fi
+          url="$(gh release view "$TAG" --repo "$REPOSITORY" --json url --jq .url)"
+          echo "page_url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Commit the record
+        if: ${{ inputs.target == 'record' }}
+        id: record
+        env:
+          REPOSITORY: ${{ inputs.repository != '' && inputs.repository || github.repository }}
+          RECORD_PATH: ${{ inputs.record_path }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          if [ -z "$RECORD_PATH" ]; then
+            echo "record_path is required for the record target" >&2
+            exit 1
+          fi
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
+          git add "$RECORD_PATH"
+          if git diff --cached --quiet; then
+            commit="$(git rev-parse HEAD)"
+          else
+            git commit -m "chore: publish record ${GITHUB_SHA}"
+            git push origin "HEAD:${BRANCH}"
+            commit="$(git rev-parse HEAD)"
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "page_url=https://github.com/${REPOSITORY}/commit/${commit}" >> "$GITHUB_OUTPUT"
+
+      - name: Write the publish receipt
+        id: receipt
+        if: always()
+        env:
+          PAGE_URL: ${{ steps.pages.outputs.page_url || steps.release.outputs.page_url || steps.record.outputs.page_url || '' }}
+          COMMIT: ${{ steps.record.outputs.commit || '' }}
+          PUBLISH_DIR: ${{ inputs.publish_dir }}
+          TARGET: ${{ inputs.target }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          mkdir -p publish-receipt
+          printf '%s\n' "$PAGE_URL" > publish-receipt/deployment-url.txt
+          printf '%s\n' "$COMMIT" > publish-receipt/commit.txt
+          python3 - "$PUBLISH_DIR" "publish-receipt/upload-manifest.json" "$TARGET" "$BRANCH" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          publish_dir, manifest_path, target, branch = sys.argv[1:5]
+          root = Path(publish_dir)
+          files = []
+          if root.is_dir():
+              for path in sorted(item for item in root.rglob("*") if item.is_file()):
+                  data = path.read_bytes()
+                  files.append(
+                      {
+                          "path": str(path.relative_to(root)),
+                          "bytes": len(data),
+                          "sha256": hashlib.sha256(data).hexdigest(),
+                      }
+                  )
+          manifest = {
+              "target": target,
+              "branch": branch,
+              "publish_dir": publish_dir,
+              "files": files,
+          }
+          Path(manifest_path).write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+          echo "page_url=$PAGE_URL" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the publish receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-receipt
+          path: publish-receipt/
+          if-no-files-found: ignore

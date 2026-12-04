@@ -73,7 +73,26 @@
             echo ${self.checks.${system}.schemas} >/dev/null
             touch $out
           '';
+
+          compiler-builder = pkgs.runCommand "check-compiler-builder" {
+            nativeBuildInputs = [
+              pkgs.bash
+              pkgs.python3
+            ];
+          } ''
+            cd ${./.}
+            python3 tests/compiler-builder/test_compiler_builder.py -v
+            touch $out
+          '';
+
+          hydra-jobs =
+            assert builtins.attrNames self.hydraJobs == [ "x86_64-linux" ];
+            assert self.hydraJobs.x86_64-linux ? full;
+            pkgs.runCommand "check-hydra-jobs" { } ''
+              touch $out
+            '';
         }
+        // (import ./tests/light-nix/checks.nix { inherit self pkgs system; })
       );
 
       devShells = forAllSystems (system: {
@@ -84,5 +103,12 @@
           ];
         };
       });
+
+      hydraJobs = {
+        x86_64-linux = {
+          full = self.packages.x86_64-linux.default;
+          checks = self.checks.x86_64-linux;
+        };
+      };
     };
 }

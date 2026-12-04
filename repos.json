@@ -298,6 +298,137 @@
         "heavy": []
       },
       "hydraJobs": "hydraJobs"
+    },
+    {
+      "name": "nom-cache-discovery",
+      "path": "nom-cache-discovery",
+      "kind": "flake",
+      "systems": ["x86_64-linux"],
+      "checks": {
+        "fast": ["checks.x86_64-linux.git-hooks-check"],
+        "nix": [
+          "checks.x86_64-linux.cli-cache-discovery",
+          "checks.x86_64-linux.release-workflow",
+          "checks.x86_64-linux.package-3-2",
+          "checks.x86_64-linux.package-3-3",
+          "checks.x86_64-linux.package-3-5"
+        ],
+        "heavy": [
+          "checks.x86_64-linux.nixos-test_all",
+          "checks.x86_64-linux.nixos-test_lix_2_95_2",
+          "checks.x86_64-linux.nixos-test_lix_2_96_0-pre-20260408_bc9fb560ac2d",
+          "checks.x86_64-linux.nixos-test_nix_2_34_8",
+          "checks.x86_64-linux.nixos-test_nix_2_35_2",
+          "checks.x86_64-linux.nixos-test_nix_2_36pre20260804_d8c24e61"
+        ]
+      },
+      "hydraJobs": "hydraJobs"
+    },
+    {
+      "name": "ojuny-pentest-server",
+      "path": "ojuny-future-repos/ojuny-pentest-server",
+      "kind": "flake",
+      "systems": ["x86_64-linux"],
+      "checks": {
+        "fast": [
+          "checks.x86_64-linux.contract-registry",
+          "checks.x86_64-linux.docs-index",
+          "checks.x86_64-linux.flake-outputs",
+          "checks.x86_64-linux.gate-inventory",
+          "checks.x86_64-linux.no-personal-data",
+          "checks.x86_64-linux.template"
+        ],
+        "nix": ["checks.x86_64-linux.mk-target"],
+        "heavy": []
+      },
+      "hydraJobs": "hydraJobs"
+    },
+    {
+      "name": "ojuny-console-desktop",
+      "path": "ojuny-future-repos/ojuny-console-desktop",
+      "kind": "flake",
+      "systems": ["x86_64-linux"],
+      "checks": {
+        "fast": [
+          "checks.x86_64-linux.option-annotation-placement",
+          "checks.x86_64-linux.settings-python",
+          "checks.x86_64-linux.settings-import",
+          "checks.x86_64-linux.steam-shortcut",
+          "checks.x86_64-linux.theme-config"
+        ],
+        "nix": [
+          "checks.x86_64-linux.session",
+          "checks.x86_64-linux.theme"
+        ],
+        "heavy": []
+      },
+      "hydraJobs": "hydraJobs"
+    },
+    {
+      "name": "ojuny-minimal-template",
+      "path": "ojuny-future-repos/ojuny-minimal-template",
+      "kind": "flake",
+      "systems": ["x86_64-linux"],
+      "checks": {
+        "fast": [],
+        "nix": ["checks.x86_64-linux.template"],
+        "heavy": []
+      },
+      "hydraJobs": "hydraJobs"
+    },
+    {
+      "name": "ojuny-minimal-installer",
+      "path": "ojuny-future-repos/ojuny-minimal-installer",
+      "kind": "flake",
+      "systems": ["x86_64-linux"],
+      "checks": {
+        "fast": [
+          "checks.x86_64-linux.fixed-paths",
+          "checks.x86_64-linux.flake-structure",
+          "checks.x86_64-linux.format",
+          "checks.x86_64-linux.python",
+          "checks.x86_64-linux.settings",
+          "checks.x86_64-linux.template-args",
+          "checks.x86_64-linux.disk-candidates",
+          "checks.x86_64-linux.layout-plan"
+        ],
+        "nix": [
+          "checks.x86_64-linux.default",
+          "checks.x86_64-linux.installer-help",
+          "checks.x86_64-linux.discovery-config",
+          "checks.x86_64-linux.live-paths",
+          "checks.x86_64-linux.tui-controls",
+          "checks.x86_64-linux.tui-wiring"
+        ],
+        "heavy": [
+          "checks.x86_64-linux.iso-size",
+          "checks.x86_64-linux.discovery-iso-size",
+          "checks.x86_64-linux.build-limits"
+        ]
+      },
+      "hydraJobs": "hydraJobs"
+    },
+    {
+      "name": "nix-web-gui",
+      "path": "ojuny-future-repos/nix-web-gui",
+      "kind": "flake",
+      "systems": ["x86_64-linux", "aarch64-linux"],
+      "checks": {
+        "fast": [
+          "checks.x86_64-linux.boundaries",
+          "checks.x86_64-linux.parity"
+        ],
+        "nix": [
+          "checks.x86_64-linux.default",
+          "checks.x86_64-linux.minimal",
+          "checks.x86_64-linux.minimal-flag",
+          "checks.x86_64-linux.minimal-renderer",
+          "checks.x86_64-linux.ui-smoke",
+          "checks.x86_64-linux.ui-smoke-editor"
+        ],
+        "heavy": ["checks.x86_64-linux.nixos-test-auth"]
+      },
+      "hydraJobs": "hydraJobs"
     }
   ]
 }

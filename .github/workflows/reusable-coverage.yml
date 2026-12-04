@@ -1,0 +1,141 @@
+name: reusable-coverage
+
+on:
+  workflow_call:
+    inputs:
+      coverage_dir:
+        description: "Directory that holds the coverage files"
+        required: false
+        type: string
+        default: "tests/coverage"
+      stage:
+        description: "Coverage gate stage"
+        required: false
+        type: number
+        default: 11
+      repos:
+        description: "Space or comma separated repository names; empty selects all"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Restore the pip cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('**/requirements*.txt', '**/pyproject.toml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-
+
+      - name: Run the coverage-file gates
+        id: gates
+        env:
+          COVERAGE_DIR: ${{ inputs.coverage_dir }}
+          STAGE: ${{ inputs.stage }}
+          REPOS: ${{ inputs.repos }}
+        run: |
+          set +e
+          mkdir -p coverage-report
+          python3 - "$COVERAGE_DIR" "$STAGE" "$REPOS" "coverage-report" <<'PY'
+          import html
+          import re
+          import sys
+          from pathlib import Path
+
+          coverage_dir, stage, repos, out_dir = sys.argv[1:5]
+          root = Path(coverage_dir)
+          out = Path(out_dir)
+          out.mkdir(parents=True, exist_ok=True)
+
+          selected = [name for name in re.split(r"[\s,]+", repos.strip()) if name]
+          if selected:
+              files = []
+              for name in selected:
+                  candidate = root / f"{name}.md"
+                  if not candidate.is_file():
+                      candidate = root / name
+                  files.append(candidate)
+          else:
+              files = sorted(root.glob("*.md")) if root.is_dir() else []
+
+          cases = []
+          failed = 0
+          for path in files:
+              name = path.stem
+              issues = []
+              log_lines = [f"coverage file: {path}", f"stage: {stage}"]
+              if not path.is_file():
+                  issues.append("file is missing")
+              else:
+                  text = path.read_text(encoding="utf-8", errors="replace")
+                  if not text.strip():
+                      issues.append("file is empty")
+                  if not re.search(r"^#\s+", text, re.MULTILINE):
+                      issues.append("file has no heading")
+                  if "- ci:" not in text:
+                      issues.append("file has no ci entry")
+                  lowered = text.lower()
+                  for token in ("todo", "tbd", "fixme", "placeholder"):
+                      if token in lowered:
+                          issues.append(f"file contains {token}")
+              if issues:
+                  failed += 1
+                  log_lines.append("status: fail")
+                  log_lines.extend(f"issue: {issue}" for issue in issues)
+              else:
+                  log_lines.append("status: pass")
+              (out / f"{name}.log").write_text(
+                  "\n".join(log_lines) + "\n", encoding="utf-8"
+              )
+              cases.append((name, issues))
+
+          cases_xml = []
+          for name, issues in cases:
+              escaped = html.escape(name)
+              if issues:
+                  message = html.escape("; ".join(issues))
+                  cases_xml.append(
+                      f'  <testcase classname="coverage.stage-{html.escape(str(stage))}" '
+                      f'name="{escaped}"><failure message="{message}"/></testcase>'
+                  )
+              else:
+                  cases_xml.append(
+                      f'  <testcase classname="coverage.stage-{html.escape(str(stage))}" '
+                      f'name="{escaped}"/>'
+                  )
+
+          junit = [
+              '<?xml version="1.0" encoding="utf-8"?>',
+              f'<testsuite name="coverage-stage-{html.escape(str(stage))}" '
+              f'tests="{len(cases)}" failures="{failed}">',
+              *cases_xml,
+              "</testsuite>",
+          ]
+          (out / "junit.xml").write_text("\n".join(junit) + "\n", encoding="utf-8")
+
+          if not files:
+              (out / "gate.log").write_text(
+                  f"no coverage files matched: {coverage_dir}\n", encoding="utf-8"
+              )
+          sys.exit(1 if failed or not files else 0)
+          PY
+          status=$?
+          exit "$status"
+
+      - name: Upload the coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage-report/
+          if-no-files-found: ignore

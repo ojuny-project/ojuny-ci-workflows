@@ -1,0 +1,98 @@
+name: reusable-vm
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name used in the report"
+        required: true
+        type: string
+      test_attribute:
+        description: "Flake attribute that builds the nixosTest"
+        required: true
+        type: string
+      system:
+        description: "System used for the test"
+        required: false
+        type: string
+        default: "x86_64-linux"
+      extra_args:
+        description: "Extra arguments passed to nix build"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          enable_kvm: true
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Restore the nix cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nix
+          key: nix-vm-${{ runner.os }}-${{ hashFiles('**/flake.lock') }}
+          restore-keys: |
+            nix-vm-${{ runner.os }}-
+
+      - name: Verify KVM
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "KVM is required to run the VM test" >&2
+            exit 1
+          fi
+
+      - name: Run the VM test
+        id: test
+        env:
+          REPO: ${{ inputs.repo }}
+          TEST_ATTRIBUTE: ${{ inputs.test_attribute }}
+          SYSTEM: ${{ inputs.system }}
+          EXTRA_ARGS: ${{ inputs.extra_args }}
+        run: |
+          set +e
+          mkdir -p vm-logs
+          extra=()
+          if [ -n "$EXTRA_ARGS" ]; then
+            read -r -a extra <<< "$EXTRA_ARGS"
+          fi
+          nix build ".#${TEST_ATTRIBUTE}" --system "$SYSTEM" --no-link --print-out-paths "${extra[@]}" > vm-logs/out-paths 2> vm-logs/nix-build.log
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            while IFS= read -r out; do
+              [ -n "$out" ] || continue
+              for candidate in driver.log log console.log serial-*.log; do
+                for file in "$out"/$candidate; do
+                  if [ -f "$file" ]; then
+                    cp "$file" "vm-logs/$(basename "$file")"
+                  fi
+                done
+              done
+              for image in "$out"/screen-*.png; do
+                if [ -f "$image" ]; then
+                  cp "$image" vm-logs/
+                fi
+              done
+            done < vm-logs/out-paths
+          fi
+          printf 'repo: %s\ntest: %s\nsystem: %s\nstatus: %s\n' "$REPO" "$TEST_ATTRIBUTE" "$SYSTEM" "$status" > vm-logs/result.txt
+          exit "$status"
+
+      - name: Upload the VM logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-logs
+          path: vm-logs/
+          if-no-files-found: ignore

@@ -1,0 +1,106 @@
+name: reusable-nixostest
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name used in the artifact"
+        required: true
+        type: string
+      test_attr:
+        description: "Flake attribute for the nixosTest"
+        required: true
+        type: string
+      iso_attr:
+        description: "ISO image attribute to boot instead of a fixture system"
+        required: false
+        type: string
+        default: ""
+      nodes:
+        description: "Number of test nodes"
+        required: false
+        type: number
+        default: 1
+      screenshot_every:
+        description: "Capture screenshots every N steps; zero disables capture"
+        required: false
+        type: number
+        default: 0
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 120
+
+permissions:
+  contents: read
+
+jobs:
+  nixostest:
+    runs-on: [self-hosted, ojuny-ci-server]
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Use the runner Nix store
+        run: nix store ping
+
+      - name: Run the nixosTest
+        id: test
+        env:
+          TEST_ATTR: ${{ inputs.test_attr }}
+          ISO_ATTR: ${{ inputs.iso_attr }}
+          NODES: ${{ inputs.nodes }}
+          SCREENSHOT_EVERY: ${{ inputs.screenshot_every }}
+        run: |
+          set +e
+          mkdir -p artifacts
+          nix build ".#${TEST_ATTR}" --no-link --print-out-paths > artifacts/out-path 2> artifacts/build.log
+          status=$?
+          if [ -n "$ISO_ATTR" ]; then
+            nix build ".#${ISO_ATTR}" --no-link --print-out-paths > artifacts/iso-path 2> artifacts/iso-build.log
+            iso_status=$?
+            if [ "$status" -eq 0 ] && [ "$iso_status" -ne 0 ]; then
+              status=$iso_status
+            fi
+          fi
+          if [ "$status" -eq 0 ]; then
+            while IFS= read -r out; do
+              [ -n "$out" ] || continue
+              if [ -f "$out/driver.log" ]; then
+                cp "$out/driver.log" artifacts/driver.log
+              elif [ -f "$out/log" ]; then
+                cp "$out/log" artifacts/driver.log
+              fi
+              for node in $(seq 1 "$NODES"); do
+                if [ -f "$out/journal-$node.log" ]; then
+                  cp "$out/journal-$node.log" "artifacts/journal-$node.log"
+                fi
+                if [ -n "$ISO_ATTR" ] && [ -f "$out/serial-$node.log" ]; then
+                  cp "$out/serial-$node.log" "artifacts/serial-$node.log"
+                fi
+              done
+              if [ "$SCREENSHOT_EVERY" -gt 0 ]; then
+                for image in "$out"/screen-*.png; do
+                  [ -f "$image" ] && cp "$image" artifacts/
+                done
+              fi
+              if [ -f "$out/log" ]; then
+                tail -n 200 "$out/log" > artifacts/assertions.log
+              fi
+            done < artifacts/out-path
+          fi
+          exit "$status"
+
+      - name: Upload the nixosTest artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nixostest-${{ inputs.repo }}
+          path: artifacts
+          if-no-files-found: ignore

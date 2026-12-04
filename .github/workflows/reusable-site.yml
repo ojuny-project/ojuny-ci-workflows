@@ -1,0 +1,188 @@
+name: reusable-site
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: "Node.js version"
+        required: false
+        type: string
+        default: "24"
+      site_url:
+        description: "Public site URL"
+        required: false
+        type: string
+        default: "https://ojuny-project.github.io"
+      site_base:
+        description: "Public site base path"
+        required: false
+        type: string
+        default: "/"
+      run_browser:
+        description: "Run the browser checks"
+        required: false
+        type: boolean
+        default: true
+    outputs:
+      dist_path:
+        description: "Built site directory"
+        value: ${{ jobs.site.outputs.dist_path }}
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      dist_path: ${{ steps.build.outputs.dist_path }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Restore the Astro and Pagefind caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            .astro
+            .pagefind
+            node_modules/.cache
+          key: astro-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            astro-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare the site report
+        run: mkdir -p site-report
+
+      - name: Type-check the site
+        id: typecheck
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm run type-check --if-present 2>&1 | tee site-report/typecheck.log
+
+      - name: Check links
+        id: linkcheck
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm run link-check --if-present 2>&1 | tee site-report/link-check.log
+
+      - name: Build the site
+        id: build
+        env:
+          PUBLIC_SITE_URL: ${{ inputs.site_url }}
+          PUBLIC_SITE_BASE: ${{ inputs.site_base }}
+          SITE_URL: ${{ inputs.site_url }}
+          SITE_BASE: ${{ inputs.site_base }}
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee site-report/build.log
+          echo "dist_path=$GITHUB_WORKSPACE/dist" >> "$GITHUB_OUTPUT"
+
+      - name: Run the browser checks
+        id: browser
+        if: ${{ inputs.run_browser }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm run test:browser --if-present 2>&1 | tee site-report/browser.log
+          mkdir -p site-report/traces site-report/screenshots
+          cp test-results/*.zip site-report/traces/ 2>/dev/null || true
+          cp test-results/*.png site-report/screenshots/ 2>/dev/null || true
+
+      - name: Write the site report
+        if: always()
+        env:
+          TYPECHECK_OUTCOME: ${{ steps.typecheck.outcome }}
+          LINKCHECK_OUTCOME: ${{ steps.linkcheck.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          BROWSER_OUTCOME: ${{ steps.browser.outcome }}
+          RUN_BROWSER: ${{ inputs.run_browser }}
+        run: |
+          mkdir -p site-report
+          python3 - "$TYPECHECK_OUTCOME" "$LINKCHECK_OUTCOME" "$BUILD_OUTCOME" "$BROWSER_OUTCOME" "$RUN_BROWSER" <<'PY'
+          import json
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          typecheck, linkcheck, build, browser, run_browser = sys.argv[1:6]
+          dist = Path("dist")
+
+
+          def status(outcome, skipped=False):
+              if skipped:
+                  return "skipped"
+              return "pass" if outcome == "success" else "fail"
+
+
+          files = [path for path in dist.rglob("*") if path.is_file()] if dist.is_dir() else []
+          by_extension = Counter(path.suffix.lower() or "none" for path in files)
+          report = {
+              "checks": {
+                  "typecheck": status(typecheck),
+                  "links": status(linkcheck),
+                  "build": status(build),
+                  "browser": status(
+                      browser, skipped=run_browser != "true"
+                  ),
+              },
+              "dist": str(dist),
+          }
+          metrics = {
+              "files": len(files),
+              "bytes": sum(path.stat().st_size for path in files),
+              "by_extension": dict(sorted(by_extension.items())),
+          }
+          Path("site-report/check.json").write_text(
+              json.dumps(report, indent=2) + "\n", encoding="utf-8"
+          )
+          Path("site-report/metrics.json").write_text(
+              json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - name: Enforce the site checks
+        if: always()
+        env:
+          TYPECHECK_OUTCOME: ${{ steps.typecheck.outcome }}
+          LINKCHECK_OUTCOME: ${{ steps.linkcheck.outcome }}
+          BROWSER_OUTCOME: ${{ steps.browser.outcome }}
+          RUN_BROWSER: ${{ inputs.run_browser }}
+        run: |
+          status=0
+          for outcome in "$TYPECHECK_OUTCOME" "$LINKCHECK_OUTCOME"; do
+            if [ "$outcome" = "failure" ]; then
+              status=1
+            fi
+          done
+          if [ "$RUN_BROWSER" = "true" ] && [ "$BROWSER_OUTCOME" = "failure" ]; then
+            status=1
+          fi
+          exit "$status"
+
+      - name: Upload the site build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-dist
+          path: dist/
+          if-no-files-found: ignore
+
+      - name: Upload the site report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-report
+          path: site-report/
+          if-no-files-found: ignore

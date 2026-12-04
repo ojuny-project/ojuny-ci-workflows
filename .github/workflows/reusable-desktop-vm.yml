@@ -1,0 +1,358 @@
+name: reusable-desktop-vm
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name used in the artifact"
+        required: true
+        type: string
+      scenario:
+        description: "session, login, splash, rollback, gui or install-settings"
+        required: true
+        type: string
+      attr:
+        description: "NixOS configuration attribute that builds the VM"
+        required: false
+        type: string
+        default: ".#nixosConfigurations.fixture"
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 60
+      screenshot_every:
+        description: "Capture a screenshot every N seconds"
+        required: false
+        type: number
+        default: 5
+      keep_vm:
+        description: "Keep the VM running after the scenario"
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      result:
+        description: "Path to the scenario result"
+        value: ${{ jobs.desktop_vm.outputs.result }}
+      scenario:
+        description: "Scenario that ran"
+        value: ${{ jobs.desktop_vm.outputs.scenario }}
+      booted:
+        description: "Whether the VM reached a boot marker"
+        value: ${{ jobs.desktop_vm.outputs.booted }}
+
+permissions:
+  contents: read
+
+jobs:
+  desktop_vm:
+    runs-on: [self-hosted, ojuny-ci-server]
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    outputs:
+      result: ${{ steps.vm.outputs.result }}
+      scenario: ${{ steps.vm.outputs.scenario }}
+      booted: ${{ steps.vm.outputs.booted }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Restore the nix cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nix
+          key: ${{ runner.os }}-desktop-vm-${{ hashFiles('**/flake.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-desktop-vm-
+
+      - name: Boot the desktop VM scenario
+        id: vm
+        env:
+          REPO: ${{ inputs.repo }}
+          SCENARIO: ${{ inputs.scenario }}
+          ATTR: ${{ inputs.attr }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          SCREENSHOT_EVERY: ${{ inputs.screenshot_every }}
+          KEEP_VM: ${{ inputs.keep_vm }}
+        run: |
+          cat > "$RUNNER_TEMP/desktop-vm.sh" <<'SCRIPT'
+          set -euo pipefail
+
+          mkdir -p screenshots
+          : > serial.log
+          : > journal.txt
+          : > ocr.txt
+          : > vm-console.log
+          : > vm-build.log
+          booted=false
+          status="fail"
+          reason=""
+          vm_pid=""
+          shot_pid=""
+          qmp_socket=""
+
+          write_result() {
+            screenshot_count="$(ls screenshots 2>/dev/null | wc -l | tr -d ' ')"
+            ocr_text="$(head -c 400 ocr.txt 2>/dev/null || true)"
+            jq -n \
+              --arg repo "$REPO" \
+              --arg scenario "$SCENARIO" \
+              --arg attr "$ATTR" \
+              --arg status "$status" \
+              --arg reason "$reason" \
+              --argjson booted "$booted" \
+              --argjson screenshots "$screenshot_count" \
+              --arg ocr "$ocr_text" \
+              '{repo:$repo, scenario:$scenario, attr:$attr, booted:$booted, status:$status, reason:$reason, screenshots:$screenshots, ocr:$ocr}' > result.json
+            echo "result=result.json" >> "$GITHUB_OUTPUT"
+            echo "scenario=$SCENARIO" >> "$GITHUB_OUTPUT"
+            echo "booted=$booted" >> "$GITHUB_OUTPUT"
+          }
+
+          cleanup() {
+            if [ -n "$shot_pid" ]; then kill "$shot_pid" 2>/dev/null || true; fi
+            if [ "$KEEP_VM" = "true" ]; then return; fi
+            if [ -n "$qmp_socket" ] && [ -S "$qmp_socket" ]; then
+              python3 "$RUNNER_TEMP/qmp.py" "$qmp_socket" quit >/dev/null 2>&1 || true
+            fi
+            if [ -n "$vm_pid" ] && kill -0 "$vm_pid" 2>/dev/null; then
+              kill "$vm_pid" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            status="skip"
+            reason="KVM is not available"
+            write_result
+            exit 0
+          fi
+
+          cat > "$RUNNER_TEMP/qmp.py" <<'PY'
+          import json
+          import socket
+          import sys
+
+          sock_path = sys.argv[1]
+          command = sys.argv[2]
+          if command == "screendump":
+              arguments = {"filename": sys.argv[3]}
+          else:
+              arguments = {}
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+              sock.settimeout(10)
+              sock.connect(sock_path)
+              greeting = b""
+              while not greeting.endswith(b"\n"):
+                  greeting += sock.recv(4096)
+
+              def send(payload):
+                  sock.sendall((json.dumps(payload) + "\n").encode())
+                  while True:
+                      data = b""
+                      while not data.endswith(b"\n"):
+                          chunk = sock.recv(4096)
+                          if not chunk:
+                              return {"error": {"desc": "qmp closed"}}
+                          data += chunk
+                      message = json.loads(data)
+                      if "return" in message or "error" in message:
+                          return message
+
+              send({"execute": "qmp_capabilities"})
+              result = send({"execute": command, "arguments": arguments})
+              print(json.dumps(result))
+              if "error" in result:
+                  raise SystemExit(1)
+          PY
+
+          if ! nix build "$ATTR.config.system.build.vm" --no-link --print-out-paths > vm-path 2> vm-build.log; then
+            status="fail"
+            reason="vm build failed"
+            write_result
+            exit 1
+          fi
+          vm_dir="$(head -n1 vm-path)"
+          vm_runner=""
+          for candidate in "$vm_dir"/bin/run-*-vm; do
+            if [ -x "$candidate" ]; then
+              vm_runner="$candidate"
+              break
+            fi
+          done
+          if [ -z "$vm_runner" ]; then
+            status="fail"
+            reason="vm runner not found"
+            write_result
+            exit 1
+          fi
+
+          qmp_socket="$PWD/qemu-qmp.sock"
+          export QEMU_OPTS="-display none -qmp unix:$qmp_socket,server,nowait -serial file:$PWD/serial.log"
+          "$vm_runner" > vm-console.log 2>&1 &
+          vm_pid=$!
+
+          for _ in $(seq 1 60); do
+            if [ -S "$qmp_socket" ]; then break; fi
+            if ! kill -0 "$vm_pid" 2>/dev/null; then break; fi
+            sleep 0.5
+          done
+          if [ ! -S "$qmp_socket" ]; then
+            status="fail"
+            reason="qmp socket did not appear"
+            write_result
+            exit 1
+          fi
+
+          ppm_to_png() {
+            local ppm="$1"
+            local png="$2"
+            if command -v magick >/dev/null 2>&1; then
+              magick "$ppm" "$png" 2>/dev/null || true
+            elif command -v convert >/dev/null 2>&1; then
+              convert "$ppm" "$png" 2>/dev/null || true
+            else
+              cp "$ppm" "$png"
+            fi
+            rm -f "$ppm"
+          }
+
+          shot() {
+            local name="$1"
+            local ppm="screenshots/$name.ppm"
+            local png="screenshots/$name.png"
+            if python3 "$RUNNER_TEMP/qmp.py" "$qmp_socket" screendump "$ppm" >/dev/null 2>&1; then
+              ppm_to_png "$ppm" "$png"
+            fi
+          }
+
+          if [ "$SCREENSHOT_EVERY" -gt 0 ]; then
+            (
+              index=0
+              while kill -0 "$vm_pid" 2>/dev/null; do
+                index=$((index + 1))
+                shot "$(printf '%03d' "$index")"
+                sleep "$SCREENSHOT_EVERY"
+              done
+            ) &
+            shot_pid=$!
+          fi
+
+          boot_timeout=$(( TIMEOUT_MINUTES * 60 ))
+          if [ "$boot_timeout" -gt 900 ]; then boot_timeout=900; fi
+          for _ in $(seq 1 "$boot_timeout"); do
+            if grep -Eqi 'login:|Reached target (Multi-User|Graphical)|Welcome to NixOS' serial.log; then
+              booted=true
+              break
+            fi
+            if ! kill -0 "$vm_pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+
+          shot final
+          if [ -n "$shot_pid" ]; then kill "$shot_pid" 2>/dev/null || true; fi
+
+          if [ -f screenshots/final.png ]; then
+            tesseract screenshots/final.png stdout > ocr.txt 2> ocr.log || true
+          fi
+          grep -Ei 'systemd|kernel|login|error|fail|rollback|generation|calamares|splash' serial.log > journal.txt || true
+
+          if [ "$booted" != "true" ]; then
+            status="fail"
+            reason="vm did not boot"
+          else
+            case "$SCENARIO" in
+              session)
+                if ! grep -Eqi 'Reached target Graphical Interface|login:' serial.log; then
+                  status="fail"
+                  reason="session did not start"
+                fi
+                ;;
+              login)
+                if ! grep -Eqi 'login:' serial.log; then
+                  status="fail"
+                  reason="login prompt missing"
+                fi
+                ;;
+              splash)
+                if ! grep -Eqi 'splash|ojuny' serial.log; then
+                  status="fail"
+                  reason="splash marker missing"
+                elif [ ! -s ocr.txt ]; then
+                  status="fail"
+                  reason="ocr text missing"
+                fi
+                ;;
+              rollback)
+                if ! grep -Eqi 'rollback|switching to generation|generation' serial.log; then
+                  status="fail"
+                  reason="rollback marker missing"
+                fi
+                ;;
+              gui)
+                if ! grep -Eqi 'Reached target Graphical Interface|mango|wayland' serial.log; then
+                  status="fail"
+                  reason="graphical session missing"
+                elif [ ! -s ocr.txt ]; then
+                  status="fail"
+                  reason="ocr text missing"
+                fi
+                ;;
+              install-settings)
+                if ! grep -Eqi 'calamares|installer|ojuny' serial.log; then
+                  status="fail"
+                  reason="installer marker missing"
+                elif [ ! -s ocr.txt ]; then
+                  status="fail"
+                  reason="ocr text missing"
+                fi
+                ;;
+              *)
+                status="fail"
+                reason="unknown scenario"
+                ;;
+            esac
+          fi
+
+          if [ "$KEEP_VM" = "true" ]; then
+            {
+              echo "pid=$vm_pid"
+              echo "qmp=$qmp_socket"
+              echo "serial=$PWD/serial.log"
+            } > vm-info.txt
+          else
+            python3 "$RUNNER_TEMP/qmp.py" "$qmp_socket" quit >/dev/null 2>&1 || true
+            for _ in $(seq 1 20); do
+              if ! kill -0 "$vm_pid" 2>/dev/null; then break; fi
+              sleep 0.5
+            done
+            if kill -0 "$vm_pid" 2>/dev/null; then kill "$vm_pid" 2>/dev/null || true; fi
+            wait "$vm_pid" 2>/dev/null || true
+            vm_pid=""
+          fi
+
+          write_result
+          if [ "$status" = "fail" ]; then exit 1; fi
+          SCRIPT
+          nix shell nixpkgs#jq nixpkgs#tesseract nixpkgs#imagemagick nixpkgs#python3 -c bash -euo pipefail "$RUNNER_TEMP/desktop-vm.sh"
+
+      - name: Upload the desktop VM artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-vm-${{ inputs.repo }}
+          path: |
+            serial.log
+            screenshots/
+            ocr.txt
+            journal.txt
+            result.json
+            vm-console.log
+            vm-build.log
+            vm-info.txt
+          if-no-files-found: ignore

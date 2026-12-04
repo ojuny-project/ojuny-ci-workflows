@@ -1,0 +1,100 @@
+name: reusable-script
+
+on:
+  workflow_call:
+    inputs:
+      shell_paths:
+        description: "Space separated shell globs"
+        required: false
+        type: string
+        default: "**/*.sh"
+      python_paths:
+        description: "Space separated Python files and directories"
+        required: false
+        type: string
+        default: "tests"
+      test_command:
+        description: "Command that runs the script test suite"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  script:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Lint the shell sources
+        id: shellcheck
+        continue-on-error: true
+        env:
+          SHELL_PATHS: ${{ inputs.shell_paths }}
+        run: |
+          set +e
+          mkdir -p script-lint-report
+          shopt -s globstar nullglob
+          files=()
+          read -r -a patterns <<< "$SHELL_PATHS"
+          for pattern in "${patterns[@]}"; do
+            while IFS= read -r file; do
+              [ -n "$file" ] && files+=("$file")
+            done < <(compgen -G "$pattern" || true)
+          done
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no shell files matched: $SHELL_PATHS" > script-lint-report/shellcheck.txt
+            exit 0
+          fi
+          shellcheck "${files[@]}" > script-lint-report/shellcheck.txt 2>&1
+
+      - name: Compile the Python sources
+        id: pycompile
+        continue-on-error: true
+        env:
+          PYTHON_PATHS: ${{ inputs.python_paths }}
+        run: |
+          set +e
+          mkdir -p script-lint-report
+          read -r -a paths <<< "$PYTHON_PATHS"
+          python3 -m compileall -q "${paths[@]}" > script-lint-report/py_compile.log 2>&1
+
+      - name: Run the script suite
+        id: test
+        continue-on-error: true
+        env:
+          TEST_COMMAND: ${{ inputs.test_command }}
+        run: |
+          set +e
+          mkdir -p script-lint-report
+          if [ -n "$TEST_COMMAND" ]; then
+            bash -c "$TEST_COMMAND" > script-lint-report/test.log 2>&1
+          else
+            python3 -m pytest > script-lint-report/test.log 2>&1
+          fi
+
+      - name: Enforce the script checks
+        if: always()
+        env:
+          SHELLCHECK_OUTCOME: ${{ steps.shellcheck.outcome }}
+          PYCOMPILE_OUTCOME: ${{ steps.pycompile.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+        run: |
+          status=0
+          for outcome in "$SHELLCHECK_OUTCOME" "$PYCOMPILE_OUTCOME" "$TEST_OUTCOME"; do
+            if [ "$outcome" = "failure" ]; then
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: Upload the script report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: script-lint-report
+          path: script-lint-report/
+          if-no-files-found: ignore

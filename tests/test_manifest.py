@@ -11,6 +11,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "manifest.json"
 
 
 class ManifestTests(unittest.TestCase):
+    # INVENTORY: manifest.9.1
     def test_load_valid(self):
         manifest = load_manifest(FIXTURE)
         self.assertEqual(manifest.names(), ("alpha", "beta"))
@@ -38,7 +39,12 @@ class ManifestTests(unittest.TestCase):
     def test_unknown_tier(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "repos.json"
-            entry = {"name": "alpha", "path": "alpha", "kind": "flake", "checks": {"slow": []}}
+            entry = {
+                "name": "alpha",
+                "path": "alpha",
+                "kind": "flake",
+                "checks": {"slow": []},
+            }
             path.write_text(json.dumps({"version": 1, "repositories": [entry]}))
             with self.assertRaises(ManifestError):
                 load_manifest(path)

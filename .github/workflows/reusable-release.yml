@@ -1,0 +1,180 @@
+name: reusable-release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag; empty resolves the nearest tag"
+        required: false
+        type: string
+        default: ""
+      asset_paths:
+        description: "Space separated flake attributes that build the release assets"
+        required: false
+        type: string
+        default: ""
+      generate_flake:
+        description: "Generate a flake for the release assets"
+        required: false
+        type: boolean
+        default: false
+      repository:
+        description: "Caller fork as owner/name; empty uses the caller repository"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      token:
+        description: "Caller token with contents write on the caller fork"
+        required: true
+    outputs:
+      tag:
+        description: "Resolved release tag"
+        value: ${{ jobs.release.outputs.tag }}
+      asset_dir:
+        description: "Directory that holds the release assets"
+        value: ${{ jobs.release.outputs.asset_dir }}
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      asset_dir: ${{ steps.assets.outputs.asset_dir }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.repository != '' && inputs.repository || github.repository }}
+          token: ${{ secrets.token }}
+          fetch-depth: 0
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Restore the nix cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nix
+          key: nix-release-${{ runner.os }}-${{ hashFiles('**/flake.lock') }}
+          restore-keys: |
+            nix-release-${{ runner.os }}-
+
+      - name: Check the caller fork
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          REPOSITORY: ${{ inputs.repository != '' && inputs.repository || github.repository }}
+        run: |
+          permission="$(gh repo view "$REPOSITORY" --json viewerPermission --jq .viewerPermission)"
+          case "$permission" in
+            ADMIN|MAINTAIN|WRITE) ;;
+            *)
+              echo "token has no write access to $REPOSITORY" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Resolve the release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          fi
+          if [ -z "$tag" ]; then
+            tag="$(git rev-parse --short HEAD)"
+          fi
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            git checkout --detach "$tag"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Generate the release flake
+        if: ${{ inputs.generate_flake }}
+        env:
+          REPOSITORY: ${{ inputs.repository != '' && inputs.repository || github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir -p release-assets
+          asset_name="$(printf '%s-%s' "$REPOSITORY" "$TAG" | tr '/ ' '--')"
+          cat > release-assets/flake.nix <<EOF
+          {
+            description = "Release assets for $REPOSITORY $TAG";
+            outputs = { self }: {
+              packages.x86_64-linux.default = builtins.path {
+                path = ./dist;
+                name = "$asset_name";
+              };
+            };
+          }
+          EOF
+
+      - name: Build the release assets
+        id: assets
+        env:
+          ASSET_PATHS: ${{ inputs.asset_paths }}
+        run: |
+          set +e
+          mkdir -p release-assets/dist
+          paths=()
+          read -r -a paths <<< "$ASSET_PATHS"
+          if [ "${#paths[@]}" -eq 0 ]; then
+            paths=(default)
+          fi
+          status=0
+          for attribute in "${paths[@]}"; do
+            if output="$(nix build ".#${attribute}" --no-link --print-out-paths 2>> release-assets/build.log)"; then
+              while IFS= read -r path; do
+                [ -n "$path" ] || continue
+                if [ -d "$path" ]; then
+                  cp -a "$path"/. release-assets/dist/
+                else
+                  cp -a "$path" release-assets/dist/
+                fi
+              done <<< "$output"
+            else
+              status=1
+            fi
+          done
+          echo "asset_dir=$GITHUB_WORKSPACE/release-assets/dist" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Write the checksums
+        if: always()
+        run: |
+          mkdir -p release-assets/dist
+          (cd release-assets/dist && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > release-assets/SHA256SUMS
+
+      - name: Upload the release assets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: ignore
+
+      - name: Attach the assets to the caller release
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          REPOSITORY: ${{ inputs.repository != '' && inputs.repository || github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          shopt -s nullglob
+          assets=(release-assets/SHA256SUMS release-assets/dist/*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "no release assets were built" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --repo "$REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --repo "$REPOSITORY" --title "$TAG" --notes "Release $TAG"
+          fi

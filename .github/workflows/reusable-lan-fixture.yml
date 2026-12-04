@@ -1,0 +1,85 @@
+name: reusable-lan-fixture
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name used in the artifact"
+        required: true
+        type: string
+      fixture_attr:
+        description: "Flake attribute for the two-machine LAN fixture"
+        required: true
+        type: string
+      roles:
+        description: "Server and client node names in the fixture"
+        required: false
+        type: string
+        default: "lan-builder lan-client"
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 120
+
+permissions:
+  contents: read
+
+jobs:
+  lan-fixture:
+    runs-on: [self-hosted, ojuny-ci-server]
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Use the runner Nix store
+        run: nix store ping
+
+      - name: Run the LAN fixture
+        id: fixture
+        env:
+          FIXTURE_ATTR: ${{ inputs.fixture_attr }}
+          ROLES: ${{ inputs.roles }}
+        run: |
+          set +e
+          mkdir -p artifacts
+          nix build ".#${FIXTURE_ATTR}" --no-link --print-out-paths > artifacts/out-path 2> artifacts/fixture.log
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            read -r server_role client_role _ <<< "$ROLES"
+            server_role=${server_role:-server}
+            client_role=${client_role:-client}
+            while IFS= read -r out; do
+              [ -n "$out" ] || continue
+              if [ -f "$out/fixture.log" ]; then
+                cat "$out/fixture.log" >> artifacts/fixture.log
+              fi
+              if [ -f "$out/journal-$server_role.log" ]; then
+                cp "$out/journal-$server_role.log" artifacts/server-journal.log
+              elif [ -f "$out/server-journal.log" ]; then
+                cp "$out/server-journal.log" artifacts/server-journal.log
+              fi
+              if [ -f "$out/journal-$client_role.log" ]; then
+                cp "$out/journal-$client_role.log" artifacts/client-journal.log
+              elif [ -f "$out/client-journal.log" ]; then
+                cp "$out/client-journal.log" artifacts/client-journal.log
+              fi
+              if [ -f "$out/probe.log" ]; then
+                cp "$out/probe.log" artifacts/probe.log
+              fi
+            done < artifacts/out-path
+          fi
+          exit "$status"
+
+      - name: Upload the LAN fixture artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lan-fixture-${{ inputs.repo }}
+          path: artifacts
+          if-no-files-found: ignore

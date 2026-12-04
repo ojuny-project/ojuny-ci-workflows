@@ -1,0 +1,219 @@
+name: reusable-heavy
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name in the manifest"
+        required: true
+        type: string
+      jobset:
+        description: "ci-server jobset such as vmTests-ojuny-installer, or none"
+        required: true
+        type: string
+      checks:
+        description: "Space separated flake attributes used when jobset is none"
+        required: false
+        type: string
+        default: ""
+      harness_scenario:
+        description: "ai-harness scenario id"
+        required: false
+        type: string
+        default: ""
+      runs_on:
+        description: "Runner label of the caller's Ojuny ci-server"
+        required: false
+        type: string
+        default: "ojuny-ci-server"
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 360
+      keep_going:
+        description: "Continue after a failed job"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      CACHIX_AUTH_TOKEN:
+        description: "Optional caller-owned Cachix token"
+        required: false
+    outputs:
+      artifact:
+        description: "Uploaded result artifact name"
+        value: ojuny-ci-${{ inputs.repo }}-heavy
+      failed:
+        description: "Number of failed heavy jobs"
+        value: ${{ jobs.heavy.outputs.failed }}
+
+permissions:
+  contents: read
+
+jobs:
+  heavy:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    outputs:
+      artifact: ojuny-ci-${{ inputs.repo }}-heavy
+      failed: ${{ steps.run.outputs.failed }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+        with:
+          enable_kvm: true
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/nix
+          key: ${{ runner.os }}-nix-${{ hashFiles('**/flake.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nix-
+      - name: Run heavy jobs
+        id: run
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          set -uo pipefail
+
+          failed=0
+          stopped=0
+          trap 'echo "$failed" > failed-count' EXIT
+          started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          system="$(nix eval --raw --impure --expr builtins.currentSystem 2>/dev/null || echo x86_64-linux)"
+          : > results.jsonl
+          : > junit-cases.xml
+          mkdir -p logs artifacts
+
+          json_safe() {
+            printf '%s' "$1" | tr -d '"\\' | tr '\n' ' '
+          }
+
+          xml_safe() {
+            printf '%s' "$1" | tr -d '<>&"\\' | tr '\n' ' '
+          }
+
+          record() {
+            status="$1"
+            check="$(json_safe "$2")"
+            duration="$3"
+            message="$(json_safe "$4")"
+            xml_check="$(xml_safe "$2")"
+            xml_message="$(xml_safe "$4")"
+            printf '{"repo":"%s","check":"%s","tier":"heavy","status":"%s","duration_seconds":%s,"message":"%s","artifacts":[]}\n' \
+              "$(json_safe "${{ inputs.repo }}")" "$check" "$status" "$duration" "$message" >> results.jsonl
+            case "$status" in
+              fail|error)
+                failed=$((failed + 1))
+                printf '<testcase classname="%s.heavy" name="%s"><failure message="%s"/></testcase>\n' \
+                  "$(xml_safe "${{ inputs.repo }}")" "$xml_check" "$xml_message" >> junit-cases.xml
+                ;;
+              skip)
+                printf '<testcase classname="%s.heavy" name="%s"><skipped message="%s"/></testcase>\n' \
+                  "$(xml_safe "${{ inputs.repo }}")" "$xml_check" "$xml_message" >> junit-cases.xml
+                ;;
+              *)
+                printf '<testcase classname="%s.heavy" name="%s"/>\n' \
+                  "$(xml_safe "${{ inputs.repo }}")" "$xml_check" >> junit-cases.xml
+                ;;
+            esac
+          }
+
+          run_job() {
+            check="$1"
+            shift
+            started="$(date +%s)"
+            if "$@" >> build.log 2>&1; then
+              record pass "$check" "$(( $(date +%s) - started ))" ""
+              return 0
+            fi
+            record fail "$check" "$(( $(date +%s) - started ))" "command failed"
+            return 1
+          }
+
+          if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            record skip "kvm" 0 "KVM is not available; heavy job skipped"
+          else
+            jobset="${{ inputs.jobset }}"
+            checks="${{ inputs.checks }}"
+            scenario="${{ inputs.harness_scenario }}"
+
+            if [ -n "$jobset" ] && [ "$jobset" != "none" ]; then
+              has_full="$(nix eval --json ".#hydraJobs.$system" --apply 'x: x ? full' 2>/dev/null || echo false)"
+              if [ "$has_full" = "true" ]; then
+                run_job "jobset:$jobset" nix build --no-link --print-out-paths ".#hydraJobs.$system.full" || {
+                  [ "${{ inputs.keep_going }}" = "true" ] || stopped=1
+                }
+              else
+                record fail "jobset:$jobset" 0 "hydraJobs.$system.full is missing"
+                if [ "${{ inputs.keep_going }}" != "true" ]; then
+                  stopped=1
+                fi
+              fi
+            elif [ -n "$checks" ]; then
+              for check in $checks; do
+                if ! run_job "$check" nix build --no-link --print-out-paths ".#$check"; then
+                  if [ "${{ inputs.keep_going }}" != "true" ]; then
+                    stopped=1
+                    break
+                  fi
+                fi
+              done
+            else
+              record skip "jobset:none" 0 "no jobset and no checks"
+            fi
+
+            if [ "$stopped" -eq 0 ] && [ -n "$scenario" ]; then
+              run_job "harness:$scenario" nix run .#harness -- run --scenario "$scenario" --artifacts artifacts || true
+            fi
+          fi
+
+          finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            printf '{\n  "runner_version": "0.1.0",\n  "started_at": "%s",\n  "finished_at": "%s",\n  "results": [' "$started_at" "$finished_at"
+            first=1
+            while IFS= read -r line; do
+              [ -n "$line" ] || continue
+              if [ "$first" -eq 1 ]; then
+                first=0
+              else
+                printf ','
+              fi
+              printf '\n    %s' "$line"
+            done < results.jsonl
+            printf '\n  ]\n}\n'
+          } > result.json
+
+          tests="$(wc -l < results.jsonl | tr -d ' ')"
+          {
+            printf '<?xml version="1.0" encoding="utf-8"?>\n'
+            printf '<testsuite name="ojuny-ci-heavy" tests="%s" failures="%s">\n' "$tests" "$failed"
+            cat junit-cases.xml
+            printf '</testsuite>\n'
+          } > junit.xml
+
+          echo "$failed" > failed-count
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+      - name: Upload heavy results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ojuny-ci-${{ inputs.repo }}-heavy
+          path: |
+            result.json
+            junit.xml
+            build.log
+            serial*.log
+            ocr.txt
+            artifacts/**
+            screenshots/**
+          if-no-files-found: ignore
+      - name: Enforce the heavy result
+        if: always()
+        run: |
+          failed="$(cat failed-count 2>/dev/null || echo 0)"
+          if [ "$failed" -gt 0 ]; then
+            exit 1
+          fi

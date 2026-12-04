@@ -1,0 +1,125 @@
+name: reusable-server-heavy
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name used in the artifact"
+        required: true
+        type: string
+      server_attr:
+        description: "NixOS configuration attribute for the ci-server"
+        required: false
+        type: string
+        default: "nixosConfigurations.ci"
+      jobset_names:
+        description: "Space separated Hydra jobset groups"
+        required: false
+        type: string
+        default: "checks vmTests"
+      peer_attr:
+        description: "Optional attribute for a cache peer on a second host"
+        required: false
+        type: string
+        default: ""
+      builder_hostname:
+        description: "Optional remote builder hostname for the round trip"
+        required: false
+        type: string
+        default: ""
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 240
+
+permissions:
+  contents: read
+
+jobs:
+  server-heavy:
+    runs-on: [self-hosted, ojuny-ci-server]
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Use the runner Nix store
+        run: nix store ping
+
+      - name: Generate the jobset JSON
+        env:
+          REPO: ${{ inputs.repo }}
+          JOBSET_NAMES: ${{ inputs.jobset_names }}
+        run: |
+          mkdir -p artifacts
+          python3 - <<'PY' > artifacts/jobsets.json
+          import json
+          import os
+
+          repo = os.environ["REPO"]
+          groups = os.environ["JOBSET_NAMES"].split()
+          jobsets = {}
+          for group in groups:
+              jobsets[f"{group}-{repo}"] = {
+                  "enabled": 1,
+                  "hidden": False,
+                  "type": 1,
+                  "flake": f"github:ojuny-project/{repo}",
+                  "description": f"{group} checks for {repo}",
+                  "checkinterval": 300,
+                  "schedulingshares": 1,
+                  "keepnr": 3,
+              }
+          print(json.dumps(jobsets, indent=2))
+          PY
+
+      - name: Boot the server configuration
+        env:
+          SERVER_ATTR: ${{ inputs.server_attr }}
+        run: |
+          set +e
+          nix build ".#${SERVER_ATTR}.config.system.build.toplevel" \
+            --no-link --print-out-paths > artifacts/boot-path 2> artifacts/boot.log
+          status=$?
+          if [ -s artifacts/boot-path ]; then
+            cat artifacts/boot-path >> artifacts/boot.log
+          fi
+          exit "$status"
+
+      - name: Evaluate the Hydra jobs
+        if: always()
+        run: nix eval --json ".#hydraJobs" > artifacts/hydra-job.log 2>&1
+
+      - name: Probe the peer and the remote builder
+        if: always()
+        env:
+          PEER_ATTR: ${{ inputs.peer_attr }}
+          BUILDER_HOSTNAME: ${{ inputs.builder_hostname }}
+        run: |
+          : > artifacts/peer-probe.log
+          if [ -n "$PEER_ATTR" ]; then
+            nix build ".#${PEER_ATTR}" --no-link --print-out-paths >> artifacts/peer-probe.log 2>&1
+          fi
+          if [ -n "$BUILDER_HOSTNAME" ]; then
+            key="$RUNNER_TEMP/ojuny-ci-server-key"
+            ssh-keygen -t ed25519 -N "" -f "$key" >> artifacts/peer-probe.log 2>&1
+            NIX_SSHOPTS="-i $key" nix store ping \
+              --store "ssh-ng://$BUILDER_HOSTNAME" >> artifacts/peer-probe.log 2>&1
+            rm -f "$key" "$key.pub"
+          fi
+          if [ ! -s artifacts/peer-probe.log ]; then
+            echo "no peer or builder configured" > artifacts/peer-probe.log
+          fi
+
+      - name: Upload the server heavy artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-heavy-${{ inputs.repo }}
+          path: artifacts
+          if-no-files-found: ignore

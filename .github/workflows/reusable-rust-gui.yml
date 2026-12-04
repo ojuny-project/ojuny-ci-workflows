@@ -1,0 +1,234 @@
+name: reusable-rust-gui
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name used in the artifact"
+        required: true
+        type: string
+      crate_dir:
+        description: "Directory that holds the crate"
+        required: false
+        type: string
+        default: "."
+      features:
+        description: "Cargo features to enable"
+        required: false
+        type: string
+        default: ""
+      test_filter:
+        description: "Cargo test filter"
+        required: false
+        type: string
+        default: ""
+      toolchain:
+        description: "Rust toolchain"
+        required: false
+        type: string
+        default: "stable"
+      use_xvfb:
+        description: "Start Xvfb on display :99"
+        required: false
+        type: boolean
+        default: false
+      sibling_repos:
+        description: "Space separated name=url sibling checkouts"
+        required: false
+        type: string
+        default: ""
+      github_token:
+        description: "Caller-supplied GitHub token for ref scans"
+        required: false
+        type: string
+        default: ""
+      gitlab_token:
+        description: "Caller-supplied GitLab token for ref scans"
+        required: false
+        type: string
+        default: ""
+    outputs:
+      junit:
+        description: "Path to the JUnit report"
+        value: ${{ jobs.rust_gui.outputs.junit }}
+      failed:
+        description: "Number of failed tests"
+        value: ${{ jobs.rust_gui.outputs.failed }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust_gui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      junit: ${{ steps.test.outputs.junit }}
+      failed: ${{ steps.test.outputs.failed }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check out sibling repositories
+        if: ${{ inputs.sibling_repos != '' }}
+        env:
+          SIBLING_REPOS: ${{ inputs.sibling_repos }}
+        run: |
+          read -r -a pairs <<< "$SIBLING_REPOS"
+          for pair in "${pairs[@]}"; do
+            name="${pair%%=*}"
+            url="${pair#*=}"
+            if [ -z "$name" ] || [ "$url" = "$pair" ]; then
+              continue
+            fi
+            git clone --depth 1 "$url" "../$name"
+          done
+
+      - name: Install GTK build inputs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libglib2.0-dev \
+            libpango1.0-dev \
+            libdbus-1-dev \
+            libvte-2.91-gtk4-dev \
+            libgdk-pixbuf-2.0-dev \
+            libcairo2-dev \
+            libgraphene-1.0-dev \
+            xvfb \
+            libgl1-mesa-dri
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.toolchain }}
+          components: rustfmt, clippy
+
+      - name: Record the rustc version
+        id: rustc
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the cargo registry and git cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.crate_dir)) }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Restore the cargo target cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ inputs.crate_dir }}/target
+          key: cargo-target-${{ runner.os }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.crate_dir)) }}-${{ steps.rustc.outputs.version }}
+          restore-keys: |
+            cargo-target-${{ runner.os }}-
+
+      - name: Start Xvfb
+        if: ${{ inputs.use_xvfb }}
+        run: |
+          Xvfb :99 -screen 0 1280x1024x24 &
+          for _ in $(seq 1 50); do
+            if [ -S /tmp/.X11-unix/X99 ]; then break; fi
+            sleep 0.1
+          done
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Check formatting
+        working-directory: ${{ inputs.crate_dir }}
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        working-directory: ${{ inputs.crate_dir }}
+        env:
+          FEATURES: ${{ inputs.features }}
+        run: |
+          set -o pipefail
+          args=()
+          if [ -n "$FEATURES" ]; then
+            args+=(--features "$FEATURES")
+          fi
+          cargo clippy --all-targets "${args[@]}" -- -D warnings 2>&1 | tee "$GITHUB_WORKSPACE/clippy-report.txt"
+
+      - name: Run cargo test
+        id: test
+        working-directory: ${{ inputs.crate_dir }}
+        env:
+          FEATURES: ${{ inputs.features }}
+          TEST_FILTER: ${{ inputs.test_filter }}
+          REPO: ${{ inputs.repo }}
+          GITHUB_TOKEN: ${{ inputs.github_token }}
+          GITLAB_TOKEN: ${{ inputs.gitlab_token }}
+        run: |
+          set +e
+          args=()
+          if [ -n "$FEATURES" ]; then
+            args+=(--features "$FEATURES")
+          fi
+          if [ -n "$TEST_FILTER" ]; then
+            args+=("$TEST_FILTER")
+          fi
+          cargo test "${args[@]}" 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test.log"
+          status=${PIPESTATUS[0]}
+          failed="$(python3 - "$REPO" "$GITHUB_WORKSPACE/cargo-test.log" "$GITHUB_WORKSPACE/cargo-junit.xml" <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          repo, log_path, junit_path = sys.argv[1:4]
+          pattern = re.compile(r"^test (.+) \.\.\. (ok|FAILED|ignored)$")
+          suite = ET.Element(
+              "testsuite",
+              name=f"{repo}.rust-gui",
+              tests="0",
+              failures="0",
+              errors="0",
+              skipped="0",
+          )
+          tests = 0
+          failures = 0
+          skipped = 0
+          with open(log_path, errors="replace") as log:
+              for line in log:
+                  match = pattern.match(line.rstrip("\n"))
+                  if not match:
+                      continue
+                  name, result = match.groups()
+                  tests += 1
+                  case = ET.SubElement(
+                      suite,
+                      "testcase",
+                      classname=f"{repo}.rust-gui",
+                      name=name,
+                      time="0",
+                  )
+                  if result == "FAILED":
+                      failures += 1
+                      ET.SubElement(case, "failure", message="cargo test failed")
+                  elif result == "ignored":
+                      skipped += 1
+                      ET.SubElement(case, "skipped", message="ignored")
+          suite.set("tests", str(tests))
+          suite.set("failures", str(failures))
+          suite.set("skipped", str(skipped))
+          ET.ElementTree(suite).write(junit_path, encoding="utf-8", xml_declaration=True)
+          print(failures)
+          PY
+          )"
+          echo "junit=cargo-junit.xml" >> "$GITHUB_OUTPUT"
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Upload the cargo results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-test-${{ inputs.repo }}
+          path: |
+            cargo-junit.xml
+            cargo-test.log
+            clippy-report.txt
+          if-no-files-found: ignore

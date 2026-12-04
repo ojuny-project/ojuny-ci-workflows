@@ -1,0 +1,186 @@
+name: reusable-docs
+
+on:
+  workflow_call:
+    inputs:
+      paths:
+        description: "Space separated files and directories to inspect"
+        required: false
+        type: string
+        default: "README.md src"
+      book_dir:
+        description: "Directory that receives the built book"
+        required: false
+        type: string
+        default: "book"
+      summary:
+        description: "Path to the mdBook SUMMARY file"
+        required: false
+        type: string
+        default: "src/SUMMARY.md"
+      mdbook_version:
+        description: "mdBook version, or latest"
+        required: false
+        type: string
+        default: "latest"
+    outputs:
+      book_path:
+        description: "Built book directory"
+        value: ${{ jobs.docs.outputs.book_path }}
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      book_path: ${{ steps.build.outputs.book_path }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Restore the nix cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nix
+          key: nix-docs-${{ runner.os }}-${{ hashFiles('**/flake.lock') }}
+          restore-keys: |
+            nix-docs-${{ runner.os }}-
+
+      - name: Restore the mdBook binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/mdbook
+          key: mdbook-${{ runner.os }}-${{ inputs.mdbook_version }}
+          restore-keys: |
+            mdbook-${{ runner.os }}-
+
+      - name: Install mdBook
+        env:
+          MDBOOK_VERSION: ${{ inputs.mdbook_version }}
+        run: |
+          if [ ! -x "$HOME/.local/bin/mdbook" ]; then
+            mkdir -p "$HOME/.local/bin"
+            if [ "$MDBOOK_VERSION" = "latest" ]; then
+              cargo install mdbook --locked --root "$HOME/.local"
+            else
+              cargo install mdbook --version "$MDBOOK_VERSION" --locked --root "$HOME/.local"
+            fi
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build the book
+        id: build
+        env:
+          BOOK_DIR: ${{ inputs.book_dir }}
+          SUMMARY: ${{ inputs.summary }}
+          PATHS: ${{ inputs.paths }}
+        run: |
+          set +e
+          mkdir -p "$BOOK_DIR"
+          echo "book_path=$GITHUB_WORKSPACE/$BOOK_DIR" >> "$GITHUB_OUTPUT"
+          book_source="$(dirname "$SUMMARY")"
+          MDBOOK_BOOK__SRC="$book_source" mdbook build . --dest-dir "$BOOK_DIR" > docs-build.log 2>&1
+          build_status=$?
+          python3 - "$BOOK_DIR" "$SUMMARY" "$PATHS" "docs-report.json" "$build_status" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          book_dir, summary, paths, report_path, build_status = sys.argv[1:6]
+
+
+          def markdown_files(spec):
+              for item in spec.split():
+                  path = Path(item)
+                  if path.is_file() and path.suffix == ".md":
+                      yield path
+                  elif path.is_dir():
+                      yield from sorted(path.rglob("*.md"))
+
+
+          files = list(markdown_files(paths))
+          link_issues = []
+          placeholder_issues = []
+          for markdown in files:
+              text = markdown.read_text(encoding="utf-8", errors="replace")
+              lowered = text.lower()
+              for token in ("todo", "tbd", "fixme", "placeholder", "lorem ipsum"):
+                  if token in lowered:
+                      placeholder_issues.append(f"{markdown}: contains {token}")
+              for match in re.finditer(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)", text):
+                  target = match.group(1).strip("<>")
+                  if target.startswith(("#", "http://", "https://", "mailto:", "tel:")):
+                      continue
+                  target = target.split("#", 1)[0]
+                  if target and not (markdown.parent / target).exists():
+                      link_issues.append(f"{markdown}: missing {target}")
+
+          summary_issues = []
+          summary_path = Path(summary)
+          if not summary_path.is_file():
+              summary_issues.append(f"{summary}: missing")
+          else:
+              for lineno, line in enumerate(
+                  summary_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+                  1,
+              ):
+                  for match in re.finditer(r"\[[^\]]+\]\(([^)\s]+)(?:\s+[^)]*)?\)", line):
+                      target = match.group(1).strip("<>").split("#", 1)[0]
+                      if not target or target.startswith(
+                          ("http://", "https://", "mailto:", "tel:")
+                      ):
+                          continue
+                      if not (summary_path.parent / target).exists():
+                          summary_issues.append(f"{summary}:{lineno}: missing {target}")
+
+          ok = (
+              int(build_status) == 0
+              and not link_issues
+              and not placeholder_issues
+              and not summary_issues
+          )
+          report = {
+              "book_dir": book_dir,
+              "files_checked": len(files),
+              "build": {"status": "pass" if int(build_status) == 0 else "fail"},
+              "links": {
+                  "status": "pass" if not link_issues else "fail",
+                  "issues": link_issues,
+              },
+              "placeholders": {
+                  "status": "pass" if not placeholder_issues else "fail",
+                  "issues": placeholder_issues,
+              },
+              "summary": {
+                  "status": "pass" if not summary_issues else "fail",
+                  "issues": summary_issues,
+              },
+              "ok": ok,
+          }
+          Path(report_path).write_text(
+              json.dumps(report, indent=2) + "\n", encoding="utf-8"
+          )
+          sys.exit(0 if ok else 1)
+          PY
+          docs_status=$?
+          if [ "$build_status" -ne 0 ] || [ "$docs_status" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload the docs report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs-book
+          path: |
+            ${{ inputs.book_dir }}/
+            docs-report.json
+          if-no-files-found: ignore

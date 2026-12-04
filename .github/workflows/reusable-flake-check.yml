@@ -1,0 +1,118 @@
+name: reusable-flake-check
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name used in the report"
+        required: true
+        type: string
+      attribute:
+        description: "Flake attribute to evaluate and build"
+        required: false
+        type: string
+        default: "checks"
+      system:
+        description: "System used for the build"
+        required: false
+        type: string
+        default: "x86_64-linux"
+      flake_ref:
+        description: "Flake reference"
+        required: false
+        type: string
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  flake_check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Resolve the nixpkgs revision
+        id: nixpkgs
+        env:
+          FLAKE_REF: ${{ inputs.flake_ref }}
+        run: |
+          revision="$(nix flake metadata "$FLAKE_REF" --json 2>/dev/null | jq -r '.locks.nodes.nixpkgs.locked.rev // empty')"
+          echo "revision=${revision:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the nix cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nix
+          key: nix-flake-check-${{ runner.os }}-${{ hashFiles('**/flake.lock') }}-${{ steps.nixpkgs.outputs.revision }}
+          restore-keys: |
+            nix-flake-check-${{ runner.os }}-
+
+      - name: Evaluate and build the attribute
+        id: build
+        env:
+          REPO: ${{ inputs.repo }}
+          ATTRIBUTE: ${{ inputs.attribute }}
+          SYSTEM: ${{ inputs.system }}
+          FLAKE_REF: ${{ inputs.flake_ref }}
+        run: |
+          set +e
+          mkdir -p flake-check-report
+          started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          started="$(date +%s)"
+          nix build "${FLAKE_REF}#${ATTRIBUTE}" --system "$SYSTEM" --no-link --print-out-paths > flake-check-report/out-paths 2> flake-check-report/build.log
+          status=$?
+          finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          duration=$(( $(date +%s) - started ))
+          python3 - "$REPO" "$ATTRIBUTE" "$SYSTEM" "$FLAKE_REF" "$status" "$started_at" "$finished_at" "$duration" <<'PY'
+          import html
+          import json
+          import sys
+          from pathlib import Path
+
+          repo, attribute, system, flake_ref, status, started_at, finished_at, duration = sys.argv[1:9]
+          ok = status == "0"
+          result = {
+              "runner_version": "0.1.0",
+              "started_at": started_at,
+              "finished_at": finished_at,
+              "results": [
+                  {
+                      "repo": repo,
+                      "check": f"flake:{attribute}",
+                      "tier": "nix",
+                      "status": "pass" if ok else "fail",
+                      "duration_seconds": int(duration),
+                      "message": "" if ok else "nix build failed",
+                      "artifacts": ["build.log"],
+                  }
+              ],
+          }
+          out = Path("flake-check-report")
+          (out / "result.json").write_text(
+              json.dumps(result, indent=2) + "\n", encoding="utf-8"
+          )
+          failure = "" if ok else '<failure message="nix build failed"/>'
+          (out / "junit.xml").write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              f'<testsuite name="{html.escape(repo)}.flake-check" tests="1" failures="{0 if ok else 1}">\n'
+              f'  <testcase classname="{html.escape(repo)}.flake-check" name="{html.escape(attribute)}">{failure}</testcase>\n'
+              "</testsuite>\n",
+              encoding="utf-8",
+          )
+          PY
+          exit "$status"
+
+      - name: Upload the flake check report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-check-report
+          path: flake-check-report/
+          if-no-files-found: ignore
