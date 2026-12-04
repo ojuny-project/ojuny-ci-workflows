@@ -111,7 +111,7 @@
           hydraPackages = lib.filterAttrs (_: lib.isDerivation) self.packages.x86_64-linux;
           hydraToplevels =
             lib.mapAttrs'
-              (name: configuration: lib.nameValuePair "nixos-${name}" configuration.config.system.build.toplevel)
+              (name: configuration: lib.nameValuePair "system-${name}" configuration.config.system.build.toplevel)
               (
                 lib.filterAttrs (
                   _: configuration:
@@ -121,12 +121,15 @@
               );
         in
         {
-          x86_64-linux = {
-            full = pkgs.linkFarm "ojuny-ci-workflows-full" (
-              lib.mapAttrsToList (name: path: { inherit name path; }) (hydraPackages // hydraToplevels)
-            );
-            checks = self.checks.x86_64-linux;
-          };
+          x86_64-linux =
+            hydraPackages
+            // hydraToplevels
+            // {
+              full = pkgs.linkFarm "ojuny-ci-workflows-full" (
+                lib.mapAttrsToList (name: path: { inherit name path; }) (hydraPackages // hydraToplevels)
+              );
+              checks = self.checks.x86_64-linux;
+            };
         };
     };
 }
