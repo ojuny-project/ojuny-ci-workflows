@@ -84,15 +84,7 @@
             python3 tests/compiler-builder/test_compiler_builder.py -v
             touch $out
           '';
-
-          hydra-jobs =
-            assert builtins.attrNames self.hydraJobs == [ "x86_64-linux" ];
-            assert self.hydraJobs.x86_64-linux ? full;
-            pkgs.runCommand "check-hydra-jobs" { } ''
-              touch $out
-            '';
         }
-        // (import ./tests/light-nix/checks.nix { inherit self pkgs system; })
       );
 
       devShells = forAllSystems (system: {
@@ -103,33 +95,5 @@
           ];
         };
       });
-
-      hydraJobs =
-        let
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          lib = nixpkgs.lib;
-          hydraPackages = lib.filterAttrs (_: lib.isDerivation) self.packages.x86_64-linux;
-          hydraToplevels =
-            lib.mapAttrs'
-              (name: configuration: lib.nameValuePair "system-${name}" configuration.config.system.build.toplevel)
-              (
-                lib.filterAttrs (
-                  _: configuration:
-                  (configuration.pkgs.stdenv.hostPlatform.system or null) == "x86_64-linux"
-                  && configuration.config.system.build ? toplevel
-                ) (self.nixosConfigurations or { })
-              );
-        in
-        {
-          x86_64-linux =
-            hydraPackages
-            // hydraToplevels
-            // {
-              full = pkgs.linkFarm "ojuny-ci-workflows-full" (
-                lib.mapAttrsToList (name: path: { inherit name path; }) (hydraPackages // hydraToplevels)
-              );
-              checks = self.checks.x86_64-linux;
-            };
-        };
     };
 }
